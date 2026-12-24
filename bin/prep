@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""prep: chores for an interview-prep repo built from InterviewPrepTemplate.
+
+Subcommands (run `prep <cmd> -h` for flags):
+  init       fill company/role placeholders and write .agents/prep.json
+  new-topic  create a topic (folder or file) from templates/ or Library/, add it to the roadmap
+  status     set a topic's status (none|IP|C) and/or rank: renames its folder, repoints references,
+             syncs the roadmap checkbox and emoji
+  progress   count roadmap topics; --write updates the Progress block in 00_Roadmap.md
+  stamp      print the next per-turn timestamp for a session doc
+  env        create the empty interview-day project (git + venv), as AI-assisted rounds require
+
+Exit codes: 0 ok, 2 usage, 3 not found / precondition missing, 4 conflict (exists or ambiguous).
+Python 3.9+, standard library only.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+
+# Resolve through symlinks so a symlinked `prep` on PATH still finds its repo.
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONFIG = os.path.join(ROOT, ".agents", "prep.json")
+ROADMAP = os.path.join(ROOT, "00_Roadmap.md")
+TEMPLATES = os.path.join(ROOT, "templates")
+LIBRARY = os.path.join(ROOT, "Library")
+
+INIT_KEYS = ("COMPANY", "ROLE", "LEVEL", "START_DATE", "TARGET_DATE")
+# Library/, templates/, playbooks/ and the root process docs stay company-agnostic, so improvements
+# can be copied back to the template (and their literal {{PLACEHOLDER}} documentation survives init).
+SKIP_DIRS = {".git", "Library", "templates", "playbooks", "bin", "tests", ".venv", "node_modules", "__pycache__"}
+INIT_SKIP_FILES = {"README.md", "PLAYBOOK.md"}  # root-relative
+TEXT_EXT = (".md", ".txt", ".py", ".json")
+STATUS_EMOJI = {"none": "⚪", "IP": "🟡", "C": "✅"}
+STAMP_RE = re.compile(r"\[(\d{1,2}:\d{2} [AP]M) · \+(\d+)m · (\d+)m total\]")
+START_RE = re.compile(r"Session Log \(started (\d{4}-\d{2}-\d{2}) (\d{1,2}:\d{2} [AP]M)\)")
+
+# topic type -> list of (template file, output name pattern); None = folder-less file in the module dir
+TOPIC_TYPES = {
+    "coding": [("coding_problem.md", "{ID}_{NAME}.md"), ("coding_interviewer_notes.md", "{ID}_Interviewer_Notes.md")],
+    "coding-dsa": [("coding_dsa_problem.md", "{ID}_{NAME}.md"), ("coding_interviewer_notes.md", "{ID}_Interviewer_Notes.md")],
+    "sd": [("sd_problem.md", "{ID}_{NAME}.md"), ("sd_reference.md", "{ID}_Reference.md")],
+    "sd-multipart": [("sd_problem_multipart.md", "{ID}_{NAME}.md"), ("sd_reference.md", "{ID}_Reference.md")],
+    "behavioral": [("behavioral_drill.md", "{ID}_{NAME}.md")],
+    "deep-dive": [("deep_dive.md", "{ID}_{NAME}.md")],
+}
+FLAT_TYPES = {"behavioral", "deep-dive"}
+LIBRARY_NAMES = {"Prompt.md": "{ID}_{NAME}.md", "Reference.md": "{ID}_Reference.md",
+                 "Interviewer_Notes.md": "{ID}_Interviewer_Notes.md"}
+
+
+class PrepError(Exception):
+    def __init__(self, code, msg, hint=None):
+        super().__init__(msg)
+        self.code, self.msg, self.hint = code, msg, hint
+
+
+def rel(path):
+    return os.path.relpath(path, ROOT)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def text_files(skip_dirs=SKIP_DIRS):
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".") or d == ".agents"]
+        for name in filenames:
+            if name.endswith(TEXT_EXT):
+                yield os.path.join(dirpath, name)
+
+
+def load_config():
+    if not os.path.exists(CONFIG):
+        raise PrepError(3, "repo not initialized (.agents/prep.json missing)",
+                        'bin/prep init --company "<Company>" --role "<Role>"')
+    with open(CONFIG, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def fill(text, values):
+    for key, val in values.items():
+        text = text.replace("{{%s}}" % key, val)
+    return text
+
+
+def clock(t):
+    """'h:mm AM' with no leading zero on the hour."""
+    return "%d:%s" % (int(t.strftime("%I")), t.strftime("%M %p"))
+
+
+def parse_clock(s, day):
+    return dt.datetime.combine(day, dt.datetime.strptime(s, "%I:%M %p").time())
+
+
+# ------------------------------------------------------------------ init
+def cmd_init(a):
+    if os.path.exists(CONFIG) and not a.force:
+        raise PrepError(4, "already initialized: %s" % rel(CONFIG), "pass --force to re-initialize")
+    today = dt.date.today().isoformat()
+    cfg = {"company": a.company, "role": a.role, "level": a.level or "", "start_date": a.start or today,
+           "target_date": a.target or "TBD", "initialized": today}
+    values = {"COMPANY": cfg["company"], "ROLE": cfg["role"], "LEVEL": cfg["level"] or "(level TBD)",
+              "START_DATE": cfg["start_date"], "TARGET_DATE": cfg["target_date"]}
+    changed = 0
+    for path in text_files():
+        if rel(path) in INIT_SKIP_FILES:
+            continue
+        text = read(path)
+        new = fill(text, values)
+        if new != text:
+            write(path, new)
+            changed += 1
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    write(CONFIG, json.dumps(cfg, indent=2) + "\n")
+    print("initialized for %s (%s): filled placeholders in %d files" % (cfg["company"], cfg["role"], changed))
+    print("next: follow playbooks/01_intake.md (paste the recruiter email into Context/Interview_Guide.md)")
+
+
+# ------------------------------------------------------------------ topics
+def module_dir(module):
+    if not re.match(r"^(\d+|Module_\d+_\w+)$", module):
+        raise PrepError(2, "--module must be a number or a Module_<n>_<Name> folder; got %r" % module)
+    if os.path.isdir(os.path.join(ROOT, module)):
+        return os.path.join(ROOT, module)
+    hits = [d for d in sorted(os.listdir(ROOT)) if d.startswith("Module_%s_" % module)]
+    if len(hits) != 1:
+        raise PrepError(3, "module %r not found (or ambiguous): %s" % (module, hits or "no Module_* match"),
+                        "ls -d Module_*")
+    return os.path.join(ROOT, hits[0])
+
+
+def topic_re(topic_id):
+    return re.compile(r"^(\d{2})-(?:(IP|C)-)?%s_(.+)$" % re.escape(topic_id))
+
+
+def find_topic_dir(topic_id):
+    rx = topic_re(topic_id)
+    hits = []
+    for mod in sorted(os.listdir(ROOT)):
+        mdir = os.path.join(ROOT, mod)
+        if mod.startswith("Module_") and os.path.isdir(mdir):
+            hits += [os.path.join(mdir, d) for d in os.listdir(mdir)
+                     if os.path.isdir(os.path.join(mdir, d)) and rx.match(d)]
+    if len(hits) > 1:
+        raise PrepError(4, "topic %s matches several folders: %s" % (topic_id, [rel(h) for h in hits]))
+    return hits[0] if hits else None
+
+
+def next_rank(mdir):
+    ranks = [int(d[:2]) for d in os.listdir(mdir) if re.match(r"^\d{2}-", d) and os.path.isdir(os.path.join(mdir, d))]
+    return max(ranks, default=0) + 1
+
+
+def roadmap_insert(module_name, line):
+    """Append a topic line at the end of the module's checkbox list in the roadmap."""
+    if not os.path.exists(ROADMAP):
+        return False
+    lines = read(ROADMAP).split("\n")
+    num = module_name.split("_")[1]
+    heading = re.compile(r"^## Module %s\b" % num)  # \b so Module 1 doesn't match Module 10
+    start = next((i for i, l in enumerate(lines) if heading.match(l)), None)
+    if start is None:
+        return False
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ") or lines[i] == "---"),
+               len(lines))
+    boxes = [i for i in range(start + 1, end) if re.match(r"^\s*- \[[ xX]\]", lines[i])]
+    at = boxes[-1] + 1 if boxes else start + 1
+    lines.insert(at, line)
+    write(ROADMAP, "\n".join(lines))
+    return True
+
+
+def cmd_new_topic(a):
+    cfg = load_config()
+    if not re.match(r"^\d+(\.\d+)*[a-z]?$", a.id):
+        raise PrepError(2, "topic id must look like 2.6, 1.5.1 or 2.0f; got %r" % a.id)
+    if not re.match(r"^[A-Za-z0-9_]+$", a.name):
+        raise PrepError(2, "name must be letters, digits and underscores (it becomes a file name); got %r" % a.name)
+    mdir = module_dir(a.module)
+    values = {"COMPANY": cfg["company"], "ROLE": cfg["role"], "LEVEL": cfg.get("level") or "(level TBD)",
+              "START_DATE": cfg["start_date"], "TARGET_DATE": cfg["target_date"], "ID": a.id, "NAME": a.name,
+              "TITLE": a.title or a.name.replace("_", " ")}
+
+    # Work out the source files and the destination directory.
+    if a.from_library:
+        src_dir = os.path.realpath(os.path.join(LIBRARY, a.from_library))
+        if not src_dir.startswith(os.path.realpath(LIBRARY) + os.sep):
+            raise PrepError(2, "--from-library must be a path inside Library/; got %r" % a.from_library)
+        if not os.path.isfile(os.path.join(src_dir, "Prompt.md")):
+            raise PrepError(3, "no Prompt.md in Library/%s" % a.from_library,
+                            "ls Library/*/Problems/")
+        extras = sorted(f for f in os.listdir(src_dir) if f.endswith(".md") and f not in LIBRARY_NAMES)
+        plan = [(os.path.join(src_dir, f), LIBRARY_NAMES[f]) for f in LIBRARY_NAMES
+                if os.path.exists(os.path.join(src_dir, f))]
+        plan += [(os.path.join(src_dir, f), "{ID}.%d_%s" % (i + 1, f)) for i, f in enumerate(extras)]
+        flat = False
+    else:
+        if a.type not in TOPIC_TYPES:
+            raise PrepError(2, "--type is required without --from-library; one of %s" % ", ".join(TOPIC_TYPES))
+        plan = [(os.path.join(TEMPLATES, t), out) for t, out in TOPIC_TYPES[a.type]]
+        flat = a.type in FLAT_TYPES
+
+    if find_topic_dir(a.id) or any(re.match(r"^%s_" % re.escape(a.id), f) for f in os.listdir(mdir)):
+        raise PrepError(4, "topic %s already exists" % a.id, "bin/prep status %s --set IP" % a.id)
+
+    if a.parent:
+        parent = find_topic_dir(a.parent)
+        if not parent:
+            raise PrepError(3, "parent topic %s has no folder" % a.parent)
+        dest, rank = parent, None
+    elif flat:
+        dest, rank = mdir, None
+    else:
+        rank = a.rank or next_rank(mdir)
+        dest = os.path.join(mdir, "%02d-%s_%s" % (rank, a.id, a.name))
+
+    # Check every output before writing any, so a conflict never leaves a half-created topic.
+    outputs = [(src, os.path.join(dest, pattern.replace("{ID}", a.id).replace("{NAME}", a.name)))
+               for src, pattern in plan]
+    clash = [rel(out) for _, out in outputs if os.path.exists(out)]
+    if clash:
+        raise PrepError(4, "already exists: %s" % ", ".join(clash))
+    os.makedirs(dest, exist_ok=True)
+    created = []
+    for src, out in outputs:
+        write(out, fill(read(src), values))
+        created.append(rel(out))
+
+    rank_txt = "**#%d** " % rank if rank else ""
+    line = "%s- [ ] %s⚪ Topic %s: %s" % ("  " if a.parent else "", rank_txt, a.id, values["TITLE"])
+    added = roadmap_insert(os.path.basename(mdir), line)
+    for c in created:
+        print("created %s" % c)
+    print("roadmap: %s" % ("added '%s'" % line.strip() if added else "NOT updated (no '## Module N' heading found)"))
+    print("next: fill the placeholders marked <...> in the new files, then re-rank 00_Roadmap.md if needed")
+
+
+def cmd_status(a):
+    if a.set is None and a.rank is None:
+        raise PrepError(2, "nothing to do: pass --set and/or --rank")
+    changes = []
+    folder = find_topic_dir(a.id)
+    if folder:
+        m = topic_re(a.id).match(os.path.basename(folder))
+        rank = a.rank if a.rank is not None else int(m.group(1))
+        status = a.set if a.set is not None else (m.group(2) or "none")
+        new_name = "%02d-%s%s_%s" % (rank, "" if status == "none" else status + "-", a.id, m.group(3))
+        old_name = os.path.basename(folder)
+        if new_name != old_name:
+            target = os.path.join(os.path.dirname(folder), new_name)
+            if os.path.exists(target) and old_name.lower() != new_name.lower():
+                raise PrepError(4, "%s already exists" % rel(target))
+            if old_name.lower() == new_name.lower():  # case-only change on a case-insensitive filesystem
+                tmp = folder + ".prep-tmp"
+                os.rename(folder, tmp)
+                os.rename(tmp, target)
+            else:
+                os.rename(folder, target)
+            repointed = 0
+            for path in text_files(skip_dirs={".git", ".venv", "node_modules", "__pycache__"}):
+                text = read(path)
+                if old_name in text:
+                    write(path, text.replace(old_name, new_name))
+                    repointed += 1
+            changes.append("renamed %s -> %s (repointed %d files)" % (old_name, new_name, repointed))
+    elif a.rank is not None:
+        raise PrepError(3, "topic %s has no folder, so it has no rank to change" % a.id)
+
+    if os.path.exists(ROADMAP):
+        lines = read(ROADMAP).split("\n")
+        rx = re.compile(r"Topic %s:" % re.escape(a.id))
+        idx = [i for i, l in enumerate(lines) if rx.search(l) and re.match(r"^\s*- \[[ xX]\]", l)]
+        if len(idx) > 1:
+            raise PrepError(4, "roadmap has %d checkbox lines for Topic %s" % (len(idx), a.id))
+        if idx:
+            i = idx[0]
+            l = lines[i]
+            if a.set is not None:
+                l = re.sub(r"- \[[ xX]\]", "- [x]" if a.set == "C" else "- [ ]", l, count=1)
+                if re.search("[⚪🟡✅]", l):
+                    l = re.sub("[⚪🟡✅]", STATUS_EMOJI[a.set], l, count=1)
+                else:
+                    l = re.sub(r"(- \[[ xX]\] (\*\*#\d+\*\* )?)", r"\1%s " % STATUS_EMOJI[a.set], l, count=1)
+            if a.rank is not None:
+                l = re.sub(r"\*\*#\d+\*\*", "**#%d**" % a.rank, l, count=1)
+            if l != lines[i]:
+                lines[i] = l
+                write(ROADMAP, "\n".join(lines))
+                changes.append("roadmap line: %s" % l.strip())
+        else:
+            changes.append("roadmap: no checkbox line for 'Topic %s:' (not updated)" % a.id)
+    if not folder and a.set is not None:
+        changes.append("no topic folder for %s (flat file or not created); folder rename skipped" % a.id)
+    print("\n".join(changes) if changes else "no changes (already in that state)")
+    print("next: log it in ACTIVITY_LOG.md, then bin/prep progress --write")
+
+
+# ------------------------------------------------------------------ progress
+def roadmap_counts():
+    if not os.path.exists(ROADMAP):
+        raise PrepError(3, "00_Roadmap.md not found")
+    module, tier = None, None
+    rows = []
+    for line in read(ROADMAP).split("\n"):
+        if line.startswith("## "):
+            module = line[3:].split(":")[0].strip() if line.startswith("## Module") else None
+            tier = None
+        t = re.match(r"^\*\*(Tier \d+)", line)
+        if t:
+            tier = t.group(1)
+        b = re.match(r"^\s*- \[([ xX])\]", line)
+        if b and module and "📖" not in line:
+            done = b.group(1) in "xX"
+            state = "done" if done else ("ip" if "🟡" in line else "todo")
+            rows.append((module, tier, state))
+    return rows
+
+
+def summarize(rows, key):
+    out = {}
+    for r in rows:
+        k = key(r)
+        if k is None:
+            continue
+        d = out.setdefault(k, {"done": 0, "ip": 0, "todo": 0})
+        d[r[2]] += 1
+    return out
+
+
+def fmt(label, d):
+    total = d["done"] + d["ip"] + d["todo"]
+    pct = round(100 * d["done"] / total) if total else 0
+    return "%s: %d of %d done (~%d%%), %d in progress" % (label, d["done"], total, pct, d["ip"])
+
+
+def cmd_progress(a):
+    rows = roadmap_counts()
+    if not rows:
+        print("no trackable topics in 00_Roadmap.md (checkbox lines under '## Module' headings, excluding 📖)")
+        return
+    lines = [fmt("**Overall**", summarize(rows, lambda r: "all")["all"])]
+    for mod, d in summarize(rows, lambda r: r[0]).items():
+        lines.append(fmt("- %s" % mod, d))
+    tiers = summarize(rows, lambda r: (r[0], r[1]) if r[1] else None)
+    for (mod, tier), d in tiers.items():
+        lines.append(fmt("  - %s, %s" % (mod.split(":")[0], tier), d))
+    body = "\n".join(lines)
+    if a.write:
+        text = read(ROADMAP)
+        start, end = "<!-- progress:start -->", "<!-- progress:end -->"
+        if start not in text or end not in text:
+            raise PrepError(3, "progress markers missing in 00_Roadmap.md", "add %s and %s around the block" % (start, end))
+        head, rest = text.split(start, 1)
+        _, tail = rest.split(end, 1)
+        stamp = "*Computed by `bin/prep progress` on %s.*" % dt.date.today().isoformat()
+        write(ROADMAP, "%s%s\n%s\n%s\n%s%s" % (head, start, body, stamp, end, tail))
+        print("updated progress block in 00_Roadmap.md")
+    print(body)
+
+
+# ------------------------------------------------------------------ stamp
+def cmd_stamp(a):
+    path = os.path.abspath(a.file)
+    if not os.path.isfile(path):
+        raise PrepError(3, "no such file: %s" % a.file)
+    now = parse_clock(a.now, dt.date.today()) if a.now else dt.datetime.now().replace(second=0, microsecond=0)
+    text = read(path)
+    if a.start:
+        if START_RE.search(text):
+            raise PrepError(4, "session already started in %s" % a.file)
+        header = "## Session Log (started %s %s)" % (now.date().isoformat(), clock(now))
+        lines = text.split("\n")
+        heading = next((i for i, l in enumerate(lines) if re.match(r"^## Session Log\b", l)), None)
+        persona = next((i for i, l in enumerate(lines) if l.startswith("## 🤖")), None)
+        if heading is not None:
+            lines[heading] = header
+        elif persona is not None:  # keep the log above the persona block and its '---' separator
+            at = persona
+            while at > 0 and lines[at - 1].strip() in ("", "---"):
+                at -= 1
+            lines[at:at] = ["", header, ""]
+        else:
+            lines += ["", header, ""]
+        write(path, "\n".join(lines))
+        print("[%s · +0m · 0m total]" % clock(now))
+        return
+    m = START_RE.search(text)
+    if not m:
+        raise PrepError(3, "no 'Session Log (started YYYY-MM-DD h:mm AM)' line in %s" % a.file,
+                        "bin/prep stamp %s --start" % a.file)
+    start = parse_clock(m.group(2), dt.date.fromisoformat(m.group(1)))
+    stamps = STAMP_RE.findall(text)
+    if stamps:
+        prev_clock, _, prev_total = stamps[-1]
+        prev = parse_clock(prev_clock, now.date())
+        if prev > now:
+            prev -= dt.timedelta(days=1)
+        delta = 0 if a.resume else int((now - prev).total_seconds() // 60)
+        total = int(prev_total) + delta
+    else:
+        delta = 0 if a.resume else max(0, int((now - start).total_seconds() // 60))
+        total = delta
+    print("[%s · +%dm · %dm total]" % (clock(now), delta, total))
+
+
+# ------------------------------------------------------------------ env
+def cmd_env(a):
+    path = os.path.abspath(os.path.expanduser(a.path))
+    if os.path.exists(path) and os.listdir(path):
+        raise PrepError(4, "%s exists and is not empty" % path)
+    os.makedirs(path, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    subprocess.run([a.python, "-m", "venv", ".venv"], cwd=path, check=True)
+    # .git/info/exclude instead of .gitignore keeps the project itself empty.
+    with open(os.path.join(path, ".git", "info", "exclude"), "a", encoding="utf-8") as f:
+        f.write(".venv/\n__pycache__/\n.pytest_cache/\n")
+    if not a.no_install:
+        subprocess.run([os.path.join(path, ".venv", "bin", "pip"), "install", "-q", "pytest"], check=True)
+    print("created %s: git repo + .venv%s; no tracked files" % (path, "" if a.no_install else " + pytest"))
+    print("next: dry-run the clean-profile checklist in Library/AI_Coding/1.6_AI_Fluency_Playbook.md §6")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="prep", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="fill company placeholders")
+    s.add_argument("--company", required=True)
+    s.add_argument("--role", required=True)
+    s.add_argument("--level")
+    s.add_argument("--start", help="YYYY-MM-DD (default today)")
+    s.add_argument("--target", help="YYYY-MM-DD of the final round, if known")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("new-topic", help="create a topic from templates/ or Library/")
+    s.add_argument("--module", required=True, help="1, 2, 3 ... or a Module_* folder name")
+    s.add_argument("--id", required=True, help="topic id, e.g. 2.6")
+    s.add_argument("--name", required=True, help="File_Safe_Name, e.g. URL_Shortener")
+    s.add_argument("--title", help="roadmap title (default: name with spaces)")
+    s.add_argument("--type", help=", ".join(TOPIC_TYPES))
+    s.add_argument("--from-library", help="e.g. System_Design/Problems/URL_Shortener")
+    s.add_argument("--rank", type=int, help="2-digit priority rank (default: next free)")
+    s.add_argument("--parent", help="put the files inside this topic's folder (e.g. a deep dive)")
+    s.set_defaults(fn=cmd_new_topic)
+
+    s = sub.add_parser("status", help="set status/rank; rename folder; sync roadmap")
+    s.add_argument("id")
+    s.add_argument("--set", choices=["none", "IP", "C"])
+    s.add_argument("--rank", type=int)
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("progress", help="count roadmap topics")
+    s.add_argument("--write", action="store_true", help="update the block between progress markers")
+    s.set_defaults(fn=cmd_progress)
+
+    s = sub.add_parser("stamp", help="print the next turn timestamp for a session doc")
+    s.add_argument("file")
+    s.add_argument("--start", action="store_true", help="write the Session Log start line, print the first stamp")
+    s.add_argument("--resume", action="store_true", help="first turn after a break: +0m, total unchanged")
+    s.add_argument("--now", help="override the clock, e.g. '2:07 PM'")
+    s.set_defaults(fn=cmd_stamp)
+
+    s = sub.add_parser("env", help="create the empty interview-day project")
+    s.add_argument("path")
+    s.add_argument("--python", default=sys.executable)
+    s.add_argument("--no-install", action="store_true", help="skip pip install pytest")
+    s.set_defaults(fn=cmd_env)
+
+    a = p.parse_args(argv)
+    try:
+        a.fn(a)
+    except PrepError as e:
+        print("error: %s" % e.msg, file=sys.stderr)
+        if e.hint:
+            print("try: %s" % e.hint, file=sys.stderr)
+        return e.code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
