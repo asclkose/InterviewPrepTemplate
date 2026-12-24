@@ -60,15 +60,10 @@ bin/prep init --company "Acme" --role "Senior Software Engineer" --level L5 --ta
 
 ```mermaid
 flowchart LR
-    A[Intake<br/><sub>recruiter emails and calls</sub>] --> B[Research<br/><sub>reported questions, company docs</sub>]
-    B --> C[Roadmap<br/><sub>ranked tiers, capacity check</sub>]
-    C --> D[Mock<br/><sub>in the document, timestamped</sub>]
-    D -->|gap found| E[Deep dive]
-    E --> C
-    D --> F[Final week<br/><sub>cheat sheets, clean environment</sub>]
-    F --> G[Debrief<br/><sub>within the hour</sub>]
-    G -->|harvest| H[(Library)]
-    H --> C
+    A[Intake] --> B[Research] --> C[Roadmap] --> D[Mock]
+    D -->|gap found| E[Deep dive] --> C
+    D --> F[Final week] --> G[Debrief]
+    G -->|harvest| H[(Library)] --> C
 ```
 
 Four loops around one repo:
